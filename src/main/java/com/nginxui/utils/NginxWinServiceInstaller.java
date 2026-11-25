@@ -33,6 +33,9 @@ public class NginxWinServiceInstaller {
 	/** 随包内置的 WinSW 包装器(使用时复制为 <服务名>.exe) */
 	private static final String WRAPPER_RESOURCE = "/winsw/winsw.exe";
 
+	/** WinSW 2.12.0 (.NET 4.0, 兼容 Server 2012 RTM/R2) */
+	private static final String WRAPPER_LEGACY = "/winsw/WinSW-2.exe";
+
 	private static final Pattern SEQ_PATTERN = Pattern.compile("^" + NAME_PREFIX + "(\\d+)$");
 
 	/** 变量 N 的格式: 1-6 位、大于 0、无前导零 */
@@ -230,13 +233,34 @@ public class NginxWinServiceInstaller {
 	}
 
 	private static void copyWrapper(File target) throws Exception {
-		InputStream in = NginxWinServiceInstaller.class.getResourceAsStream(WRAPPER_RESOURCE);
+		String resource = pickWrapperResource();
+		InputStream in = NginxWinServiceInstaller.class.getResourceAsStream(resource);
 		if (in == null) {
-			throw new IllegalStateException("内置服务包装器资源缺失: " + WRAPPER_RESOURCE);
+			throw new IllegalStateException("内置服务包装器资源缺失: " + resource + " (os.version="
+					+ System.getProperty("os.version") + ")");
 		}
 		try (InputStream input = in; OutputStream out = Files.newOutputStream(target.toPath())) {
 			IoUtil.copy(input, out);
 		}
+	}
+
+	/**
+	 * 按操作系统版本选择 WinSW 包装器:
+	 * <ul>
+	 *   <li>Windows 10 / Server 2016+ → 使用新版 WinSW (.NET 4.6.2+)</li>
+	 *   <li>Windows 8 / Server 2012(RTM/R2) → 使用 WinSW 2.12.0 (.NET 4.0)</li>
+	 * </ul>
+	 * os.version 对应: 6.1=Win7/2008R2, 6.2=Win8/2012, 6.3=Win8.1/2012R2, 10.0=Win10+/2016+
+	 */
+	private static String pickWrapperResource() {
+		String v = System.getProperty("os.version", "");
+		if (v.startsWith("6.1.") || v.startsWith("6.2.") || v.startsWith("6.3.")) {
+			// Server 2012 系列及更早
+			if (NginxWinServiceInstaller.class.getResource(WRAPPER_LEGACY) != null) {
+				return WRAPPER_LEGACY;
+			}
+		}
+		return WRAPPER_RESOURCE;
 	}
 
 	/** 执行包装器子命令(install/uninstall), 失败抛异常并携带输出 */

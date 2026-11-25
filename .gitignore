@@ -24,6 +24,7 @@ logs/
 .classpath
 .project
 .settings/
+.trae/
 
 # ============== 系统/工具临时目录 ==============
 .DS_Store

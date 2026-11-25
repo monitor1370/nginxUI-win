@@ -23,7 +23,7 @@
 
 ## 🖥 运行环境
 
-- **操作系统**：Windows 10 / 11 / Server 2016+
+- **操作系统**：Windows 10 / 11 / Server 2016+（推荐）；Server 2012 R2 兼容模式（注册服务时自动切换 WinSW 2.12.0，仅需 .NET Framework 4.0+）
 - **Java 版本**：17+（构建产物已包含内置 JRE，无需单独安装）
 - **Nginx**：用户自行安装（`nginx.exe` 所在目录）
 
