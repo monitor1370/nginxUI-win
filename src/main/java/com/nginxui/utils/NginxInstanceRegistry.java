@@ -53,6 +53,18 @@ public class NginxInstanceRegistry {
 
 	private final List<NginxInstanceEntry> entries = new ArrayList<NginxInstanceEntry>();
 
+	/** 最近一次创建/加载的注册表: 供静态工具(如启动前端口检查)读取全部实例 */
+	private static volatile NginxInstanceRegistry current;
+
+	public NginxInstanceRegistry() {
+		current = this;
+	}
+
+	/** 当前进程内的注册表实例(可能为 null: 尚未加载) */
+	public static NginxInstanceRegistry current() {
+		return current;
+	}
+
 	/** 宽松加载: JSON 损坏时按空表重建(实例会被重新发现), 仅记录告警 */
 	public static NginxInstanceRegistry load(String json) {
 		try {

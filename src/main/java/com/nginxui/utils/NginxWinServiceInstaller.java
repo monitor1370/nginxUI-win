@@ -38,6 +38,24 @@ public class NginxWinServiceInstaller {
 
 	private static final Pattern SEQ_PATTERN = Pattern.compile("^" + NAME_PREFIX + "(\\d+)$");
 
+	/**
+	 * 是否为本工具标准方式安装的实例: 有服务名, 且实例目录内存在
+	 * {@code <服务名>.xml} 与配套 WinSW 包装器 {@code <服务名>.exe}.
+	 * 扫描到的手工安装实例通常不满足(没有包装器/XML).
+	 */
+	public static boolean hasStandardWrapper(com.nginxui.ext.NginxInstanceEntry entry) {
+		if (entry == null) {
+			return false;
+		}
+		String svc = StrUtil.trimToEmpty(entry.getWinServiceName());
+		String dir = StrUtil.trimToEmpty(entry.getNginxDir());
+		if (StrUtil.isEmpty(svc) || StrUtil.isEmpty(dir)) {
+			return false;
+		}
+		File d = new File(dir);
+		return new File(d, svc + ".xml").isFile() && new File(d, svc + ".exe").isFile();
+	}
+
 	/** 变量 N 的格式: 1-6 位、大于 0、无前导零 */
 	private static final Pattern SUFFIX_PATTERN = Pattern.compile("^[1-9][0-9]{0,5}$");
 

@@ -55,15 +55,28 @@ public class NginxUpgradeManager {
 		public boolean restarted;
 		/** 在线升级时安装包下载超时(>180 秒): UI 据此停用在线升级入口 */
 		public boolean downloadTimeout;
+		/** 失败原因是权限不足(需要在管理员权限下重试) */
+		public boolean permissionDenied;
+		/** 非标准实例走"全新标准安装"时新建的实例(仅 success=true 时有效) */
+		public NginxInstanceEntry newEntry;
+		/** 非标准实例走"全新标准安装"时的配置迁移结果 */
+		public NginxConfigMigration.Result migration;
 	}
 
 	private final File home;
 	private final List<NginxInstanceEntry> allEntries;
+	/** 全新标准安装(非标准实例迁移)需要注册新实例; 纯升级场景可为 null */
+	private final NginxInstanceRegistry registry;
 
 	public NginxUpgradeManager(File home, List<NginxInstanceEntry> allEntries) {
+		this(home, allEntries, null);
+	}
+
+	public NginxUpgradeManager(File home, List<NginxInstanceEntry> allEntries, NginxInstanceRegistry registry) {
 		this.home = home;
 		this.allEntries = allEntries == null ? new ArrayList<NginxInstanceEntry>()
 				: allEntries;
+		this.registry = registry;
 	}
 
 	public File historyFile() {
@@ -111,6 +124,15 @@ public class NginxUpgradeManager {
 		r.fromVersion = fromVersion;
 		log(p, "当前版本: " + StrUtil.emptyToDefault(fromVersion, "未知") + "，程序: " + exePath);
 
+		// --- 0) 前置检查: 升级需要在工具目录解压/替换文件, 无写权限时提前失败 ---
+		File work = NginxPackageManager.workDir();
+		if (work == null || !FilePermissionUtil.canWrite(work)) {
+			r.permissionDenied = true;
+			return fail(r, "无法写入升级缓存目录: "
+					+ (work == null ? "(创建失败)" : work.getAbsolutePath()) + "\n"
+					+ "升级需要在工具目录下解压并替换文件，当前账号没有写权限。" + permissionHint(), p);
+		}
+
 		// --- 1) 取得安装包 ---
 		File zip;
 		String target;
@@ -132,7 +154,7 @@ public class NginxUpgradeManager {
 			if (localZip == null && isDownloadTimeout(e)) {
 				r.downloadTimeout = true;
 			}
-			return fail(r, "获取安装包失败: " + e.getMessage(), p);
+			return fail(r, "获取安装包失败: " + e.getMessage(), p, e);
 		}
 		r.toVersion = target;
 
@@ -151,7 +173,7 @@ public class NginxUpgradeManager {
 					new File(NginxPackageManager.workDir(), "pkg"), m -> log(p, m));
 			newExe = pkg.nginxExe;
 		} catch (Exception e) {
-			return fail(r, "解压失败: " + e.getMessage(), p);
+			return fail(r, "解压失败: " + e.getMessage(), p, e);
 		}
 
 		// --- 3) 用新版本预检配置: 不通过则完全不改动现有文件 ---
@@ -198,7 +220,7 @@ public class NginxUpgradeManager {
 			log(p, "备份: " + backup.getName());
 		} catch (Exception e) {
 			restartAll(stopped, p);
-			return fail(r, "备份失败，已中止升级: " + e.getMessage(), p);
+			return fail(r, "备份失败，已中止升级: " + e.getMessage(), p, e);
 		}
 
 		// --- 7) 替换 ---
@@ -217,7 +239,7 @@ public class NginxUpgradeManager {
 			FileUtil.del(temp);
 			restoreQuietly(backup, exe, p);
 			restartAll(stopped, p);
-			return fail(r, "替换失败(程序文件可能仍被其它进程占用): " + e.getMessage(), p);
+			return fail(r, "替换失败(程序文件可能仍被其它进程占用): " + e.getMessage(), p, e);
 		}
 
 		// --- 8) 复验 ---
@@ -245,6 +267,180 @@ public class NginxUpgradeManager {
 				+ (startErrors.isEmpty() ? "" : "；部分实例启动失败: " + StrUtil.join("；", startErrors));
 		writeHistory(record(entry, "upgrade", r.fromVersion, r.toVersion, exePath, backup, r.success, null));
 		return r;
+	}
+
+	/**
+	 * 非标准(扫描到的手工安装)实例: 跳过就地升级, 按标准方式全新安装目标版本,
+	 * 再把原实例的 nginx.conf / include 子配置 / 证书私钥迁移到新实例。
+	 *
+	 * 安全约束(原实例完全只读):
+	 *  - 不修改、不删除、不移动原实例目录下的任何文件;
+	 *  - 不停止原实例的服务或进程, 新实例注册服务后也不自动启动;
+	 *  - 任一步失败都会回滚新建实例, 原实例保持原状。
+	 */
+	public UpgradeResult installStandardFromDiscovered(NginxInstanceEntry entry, String targetVersion,
+			File localZip, File installRoot, Progress p) {
+		UpgradeResult r = new UpgradeResult();
+		if (entry == null) {
+			return fail(r, "实例不存在", p);
+		}
+		String srcDir = StrUtil.trimToEmpty(entry.getNginxDir());
+		String srcConf = StrUtil.trimToEmpty(entry.getConfPath());
+		String srcExe = StrUtil.trimToEmpty(entry.getNginxExe());
+		File prefix = new File(srcDir);
+		File conf = new File(srcConf);
+		File exe = new File(srcExe);
+		if (StrUtil.isEmpty(srcDir) || !prefix.isDirectory()) {
+			return fail(r, "原实例目录不存在: " + StrUtil.emptyToDefault(srcDir, "(未识别)"), p);
+		}
+		if (StrUtil.isEmpty(srcConf) || !conf.isFile()) {
+			return fail(r, "原实例主配置不存在: " + StrUtil.emptyToDefault(srcConf, "(未识别)"), p);
+		}
+		if (StrUtil.isEmpty(srcExe) || !exe.isFile()) {
+			return fail(r, "原实例 nginx.exe 不存在: " + StrUtil.emptyToDefault(srcExe, "(未识别)"), p);
+		}
+		if (installRoot == null) {
+			return fail(r, "请选择新实例的安装位置", p);
+		}
+		File root;
+		try {
+			root = FileUtil.mkdir(installRoot.getAbsoluteFile());
+		} catch (Exception e) {
+			return fail(r, "安装位置不可用: " + e.getMessage(), p);
+		}
+		if (root == null || !root.isDirectory() || !FilePermissionUtil.canWrite(root)) {
+			r.permissionDenied = true;
+			return fail(r, "安装位置不可写: " + installRoot.getAbsolutePath() + permissionHint(), p);
+		}
+		if (registry == null) {
+			return fail(r, "实例注册表不可用, 无法创建标准实例", p);
+		}
+		if (StrUtil.isEmpty(targetVersion) && localZip == null) {
+			return fail(r, "请选择目标版本", p);
+		}
+
+		boolean running;
+		try {
+			running = NginxDashboardUtils.isInstanceRunning(entry);
+		} catch (Exception e) {
+			running = false;
+		}
+		log(p, "========== 非标准安装实例: 改为全新标准安装 + 配置迁移 ==========");
+		log(p, "原实例目录(只读): " + prefix.getAbsolutePath());
+		log(p, "原实例主配置(只读): " + conf.getAbsolutePath());
+		log(p, "原实例服务: " + StrUtil.emptyToDefault(entry.getWinServiceName(), "(未注册服务)")
+				+ "，当前状态: " + (running ? "运行中" : "未运行"));
+		log(p, "原则: 原实例目录下的任何文件都不会被修改、删除或移动");
+
+		// --- 1) 全新标准安装(含实例注册与 Windows 服务注册, 不启动服务) ---
+		stage(p, 5, "准备全新标准安装");
+		NginxInstallManager installManager = new NginxInstallManager(home, registry);
+		NginxInstallManager.Progress ip = new NginxInstallManager.Progress() {
+			@Override
+			public void log(String message) {
+				p.log("[安装] " + message);
+			}
+
+			@Override
+			public void stage(String label) {
+				p.stage(25, "[安装] " + label);
+			}
+		};
+		NginxInstallManager.InstallResult ir;
+		try {
+			ir = installManager.install(targetVersion, localZip, root, null, ip);
+		} catch (Exception e) {
+			return fail(r, "全新安装异常中止(原实例未做任何改动): " + e.getMessage(), p, e);
+		}
+		if (ir == null || !ir.success || ir.entry == null) {
+			String msg = ir == null ? "未知原因" : StrUtil.nullToEmpty(ir.message);
+			if (StrUtil.containsAny(msg, "权限", "拒绝访问", "Access is denied")) {
+				r.permissionDenied = true;
+			}
+			return fail(r, "全新安装失败(原实例未做任何改动): " + msg, p);
+		}
+		File newDir = new File(StrUtil.trimToEmpty(ir.entry.getNginxDir()));
+		File newConf = new File(StrUtil.trimToEmpty(ir.entry.getConfPath()));
+		r.fromVersion = currentVersion(entry);
+		log(p, "新标准实例已创建: " + newDir.getAbsolutePath());
+		log(p, "新实例服务: " + ir.entry.getWinServiceName() + "（已注册，未启动）");
+
+		// --- 2) 配置迁移: nginx.conf → include 子配置 → 证书/私钥 ---
+		stage(p, 55, "迁移配置(原实例只读)");
+		NginxConfigMigration.Result mr = NginxConfigMigration.migrate(prefix, conf, newDir, newConf);
+		r.migration = mr;
+		for (String line : mr.copied) {
+			log(p, "[迁移] " + line);
+		}
+		for (String line : mr.rewritten) {
+			log(p, "[改写] " + line);
+		}
+		for (String line : mr.external) {
+			log(p, "[外部] " + line);
+		}
+		for (String line : mr.warnings) {
+			log(p, "[提示] " + line);
+		}
+		for (String line : mr.errors) {
+			log(p, "[错误] " + line);
+		}
+		log(p, "迁移结果: " + mr.summary());
+		if (!mr.ok) {
+			rollbackNewInstall(ir.entry, p);
+			return fail(r, "配置迁移/完整性校验失败，已回滚新实例（原实例未做任何改动）: "
+					+ StrUtil.join("；", mr.errors), p);
+		}
+
+		// --- 3) 新实例配置校验: 必须能用迁移后的配置启动 ---
+		stage(p, 80, "新实例配置校验 (nginx -t)");
+		NginxDashboardUtils.ConfigTestResult test = NginxDashboardUtils.testInstanceConfigWithExe(
+				ir.entry, StrUtil.trimToEmpty(ir.entry.getNginxExe()));
+		log(p, test.output);
+		if (!test.success) {
+			rollbackNewInstall(ir.entry, p);
+			return fail(r, "新实例配置校验未通过，已回滚(原实例未做任何改动): " + test.message, p);
+		}
+
+		// --- 4) 审计日志: 安装步骤 / 迁移清单 / 原实例保留状态 ---
+		stage(p, 95, "记录审计日志");
+		log(p, "新实例配置校验通过；服务已注册但未启动，请确认后手动启动新实例");
+		log(p, "原实例保留状态: 目录 " + prefix.getAbsolutePath()
+				+ "，服务 " + StrUtil.emptyToDefault(entry.getWinServiceName(), "(无)")
+				+ "，运行状态 " + (running ? "运行中（未改动）" : "未运行（未改动）"));
+
+		stage(p, 100, "完成");
+		r.success = true;
+		r.toVersion = ir.installedVersion;
+		r.newEntry = ir.entry;
+		r.message = "标准安装完成：nginx-" + StrUtil.emptyToDefault(ir.installedVersion, "?")
+				+ " → " + ir.entry.getWinServiceName() + "\n"
+				+ "配置迁移：" + mr.summary() + "\n"
+				+ "原实例未被修改；新实例服务已注册但未启动，请确认后手动启动。";
+		return r;
+	}
+
+	/** 回滚新建实例(仅删除本次新建的目录/服务/注册项, 不触碰原实例) */
+	private void rollbackNewInstall(NginxInstanceEntry created, Progress p) {
+		if (created == null) {
+			return;
+		}
+		String svc = StrUtil.trimToEmpty(created.getWinServiceName());
+		if (StrUtil.isNotEmpty(svc)) {
+			String err = WindowsNginxServiceUtils.uninstallService(svc, true);
+			log(p, "回滚: 卸载新实例服务 " + svc + (err == null ? " 完成" : " - " + err));
+		}
+		try {
+			if (registry != null && created.getId() != null) {
+				registry.remove(created.getId());
+			}
+		} catch (Exception e) {
+			log(p, "回滚: 移除实例注册失败 - " + e.getMessage());
+		}
+		File dir = new File(StrUtil.trimToEmpty(created.getNginxDir()));
+		if (dir.isDirectory()) {
+			FileUtil.del(dir);
+			log(p, "回滚: 已删除新建实例目录 " + dir.getAbsolutePath());
+		}
 	}
 
 	/**
@@ -304,7 +500,7 @@ public class NginxUpgradeManager {
 			Files.copy(backup.toPath(), exe.toPath(), StandardCopyOption.REPLACE_EXISTING);
 		} catch (Exception e) {
 			restartAll(stopped, p);
-			return fail(r, "恢复备份失败: " + e.getMessage(), p);
+			return fail(r, "恢复备份失败: " + e.getMessage(), p, e);
 		}
 
 		stage(p, 75, "校验回滚版本");
@@ -473,6 +669,24 @@ public class NginxUpgradeManager {
 		r.message = message;
 		log(p, "失败: " + message);
 		return r;
+	}
+
+	/** 失败且带原始异常: 识别"权限不足"并补充可执行的下一步提示 */
+	private static UpgradeResult fail(UpgradeResult r, String message, Progress p, Throwable cause) {
+		UpgradeResult out = fail(r, message, p);
+		out.permissionDenied = ErrorReporter.isPermissionDenied(cause);
+		if (out.permissionDenied) {
+			out.message = message + "\n\n原因：当前账号没有写入目标目录的权限。" + permissionHint();
+		}
+		return out;
+	}
+
+	/** 权限不足时的下一步提示(区分是否已经是管理员) */
+	private static String permissionHint() {
+		if (SystemTool.isElevated()) {
+			return "\n请检查目标目录是否被设为只读，或文件正被其它程序(杀毒软件等)占用后重试。";
+		}
+		return "\n请关闭本工具，右键选择「以管理员身份运行」后重试。";
 	}
 
 	/** 下载耗时超过 180 秒: 直接判定下载失败, 由 UI 停用在线升级入口 */

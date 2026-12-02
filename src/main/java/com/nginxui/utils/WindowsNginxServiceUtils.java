@@ -335,7 +335,11 @@ public class WindowsNginxServiceUtils {
 		if (code == 1069) {
 			return "服务因登录账户问题无法启动(1069)，请检查服务属性中的登录身份";
 		}
-		return "Windows 服务操作失败(" + code + "): " + (e == null ? "" : e.getMessage());
+		String msg = e == null ? "" : StrUtil.nullToEmpty(e.getMessage());
+		if (msg.toLowerCase().contains("non-pending state")) {
+			return "服务启动较慢，未在等待时间内进入运行状态，请稍后到实例总览确认状态";
+		}
+		return "Windows 服务操作失败(" + code + "): " + msg;
 	}
 
 	/**

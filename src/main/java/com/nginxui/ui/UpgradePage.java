@@ -43,6 +43,7 @@ import com.nginxui.ext.NginxInstanceEntry;
 import com.nginxui.ext.NginxUpgradeRecord;
 import com.nginxui.utils.NginxPackageManager;
 import com.nginxui.utils.NginxUpgradeManager;
+import com.nginxui.utils.NginxWinServiceInstaller;
 
 import cn.hutool.core.util.StrUtil;
 
@@ -97,6 +98,11 @@ public class UpgradePage extends JPanel {
 	/** 程序化设置下拉选中时不触发页面重建 */
 	private boolean switchingInstance;
 
+	// 非标准实例(扫描到的手工安装): 走全新标准安装 + 配置迁移
+	private final boolean nonStandard;
+	private JTextField tfInstallRoot;
+	private JButton btnBrowseInstallRoot;
+
 	// 状态 / 日志
 	private StatusCard statusCard;
 	private PillLabel lblStage;
@@ -127,7 +133,9 @@ public class UpgradePage extends JPanel {
 	public UpgradePage(MainFrame owner, NginxInstanceEntry entry) {
 		this.owner = owner;
 		this.entry = entry;
-		this.manager = new NginxUpgradeManager(new File(owner.appHome()), owner.registryEntries());
+		this.manager = new NginxUpgradeManager(new File(owner.appHome()), owner.registryEntries(),
+				owner.instanceRegistry());
+		this.nonStandard = !NginxWinServiceInstaller.hasStandardWrapper(entry);
 		this.instanceChoices = new ArrayList<NginxInstanceEntry>();
 		boolean found = false;
 		for (NginxInstanceEntry e : owner.upgradableEntries()) {
@@ -179,9 +187,14 @@ public class UpgradePage extends JPanel {
 		top.add(networkAlert, gc);
 		gc.gridy = 1;
 		top.add(buildTargetRow(), gc);
-		gc.gridy = 2;
+		int row = 2;
+		if (nonStandard) {
+			gc.gridy = row++;
+			top.add(buildInstallRootRow(), gc);
+		}
+		gc.gridy = row++;
 		top.add(buildModeRow(), gc);
-		gc.gridy = 3;
+		gc.gridy = row;
 		gc.insets = new Insets(0, 0, 0, 0);
 		top.add(buildModeHost(), gc);
 		JPanel content = new JPanel(new BorderLayout());
@@ -279,11 +292,75 @@ public class UpgradePage extends JPanel {
 
 	/** 页面标题行: 与实例总览页一致(标题 + 目标实例说明) */
 	private JPanel buildHeader() {
-		PageHeader header = new PageHeader("版本升级",
-				"目标实例：" + MainFrame.InstanceRow.displayName(entry)
-						+ "（升级前自动 nginx -t 预检，失败自动回滚）");
+		PageHeader header;
+		if (nonStandard) {
+			header = new PageHeader("版本升级",
+					"目标实例：" + MainFrame.InstanceRow.displayName(entry)
+							+ "（扫描到的手工安装实例 → 将全新标准安装并迁移配置，原目录只读）");
+		} else {
+			header = new PageHeader("版本升级",
+					"目标实例：" + MainFrame.InstanceRow.displayName(entry)
+							+ "（升级前自动 nginx -t 预检，失败自动回滚）");
+		}
 		header.setBorder(BorderFactory.createEmptyBorder(0, 12, 8, 12));
 		return header;
+	}
+
+	/** 非标准实例: 新标准实例的安装位置(默认工具目录下的 instances) */
+	private JPanel buildInstallRootRow() {
+		JPanel row = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 0));
+		row.setOpaque(false);
+		row.add(Theme.label("安装位置", Theme.BODY_BOLD, Theme.TEXT));
+
+		tfInstallRoot = new JTextField(com.nginxui.utils.NginxInstallManager
+				.defaultInstancesRoot(new File(owner.appHome())).getAbsolutePath());
+		tfInstallRoot.setFont(Theme.BODY);
+		tfInstallRoot.setPreferredSize(new Dimension(360, Theme.BUTTON_HEIGHT));
+		row.add(tfInstallRoot);
+
+		btnBrowseInstallRoot = Theme.toolButton("浏览…");
+		btnBrowseInstallRoot.addActionListener(e -> browseInstallRoot());
+		row.add(btnBrowseInstallRoot);
+
+		row.add(Theme.label("将在该目录下新建独立实例目录；原实例目录不会被修改", Theme.SMALL, Theme.TEXT_MUTED));
+		return row;
+	}
+
+	private void browseInstallRoot() {
+		JFileChooser chooser = new JFileChooser();
+		chooser.setFileSelectionMode(JFileChooser.DIRECTORIES_ONLY);
+		chooser.setDialogTitle("选择新实例的安装位置");
+		String current = StrUtil.trimToEmpty(tfInstallRoot.getText());
+		if (StrUtil.isNotEmpty(current)) {
+			File dir = new File(current);
+			if (dir.isDirectory()) {
+				chooser.setCurrentDirectory(dir);
+			}
+		}
+		if (chooser.showOpenDialog(this) == JFileChooser.APPROVE_OPTION
+				&& chooser.getSelectedFile() != null) {
+			tfInstallRoot.setText(chooser.getSelectedFile().getAbsolutePath());
+		}
+	}
+
+	/** 安装位置: 未填/不可用返回 null */
+	private File installRootOrNull() {
+		if (tfInstallRoot == null) {
+			return null;
+		}
+		String path = StrUtil.trimToEmpty(tfInstallRoot.getText());
+		if (StrUtil.isEmpty(path)) {
+			return null;
+		}
+		File dir = new File(path);
+		if (!dir.isDirectory()) {
+			try {
+				dir = cn.hutool.core.io.FileUtil.mkdir(dir);
+			} catch (Exception e) {
+				return null;
+			}
+		}
+		return dir != null && dir.isDirectory() ? dir : null;
 	}
 
 	/** 升级前置区域: 目标实例下拉, 明确本次升级的作用对象 */
@@ -785,10 +862,14 @@ public class UpgradePage extends JPanel {
 		}
 		String current = StrUtil.trim(lblCurrent.getText());
 		if (version.equals(current)) {
-			JOptionPane.showMessageDialog(this,
-					"当前已是 " + version + "，无需升级。\n如需降级，请选择更低的版本。",
-					"nginxUI - 在线升级", JOptionPane.INFORMATION_MESSAGE);
-			return;
+			if (!nonStandard) {
+				JOptionPane.showMessageDialog(this,
+						"当前已是 " + version + "，无需升级。\n如需降级，请选择更低的版本。",
+						"nginxUI - 在线升级", JOptionPane.INFORMATION_MESSAGE);
+				return;
+			}
+			// 非标准实例: 版本相同也要走"标准安装 + 配置迁移", 由确认框说明
+			appendLog("目标版本与当前版本相同(" + version + ")，非标准实例仍会按标准方式全新安装");
 		}
 		runUpgrade(version, null, "在线下载 nginx-" + version + ".zip");
 	}
@@ -814,16 +895,43 @@ public class UpgradePage extends JPanel {
 	}
 
 	private void runUpgrade(String targetVersion, File localZip, String modeText) {
-		String object = "实例「" + MainFrame.InstanceRow.displayName(entry) + "」\n升级方式：" + modeText;
-		String consequence = "将用新版本执行 nginx -t 预检，随后停止该实例（以及与它共用同一 nginx.exe 的其它实例），"
-				+ "备份并替换 nginx.exe 后重新启动；升级期间站点不可访问。";
-		String reversibility = "可撤销：升级成功后可通过「回滚」恢复上一版本；失败会自动还原备份，"
-				+ "配置、站点与日志文件均不受影响。";
-		if (!ConfirmDialog.confirm(this, "确认升级", object, consequence, reversibility, "升级")) {
+		final File installRoot;
+		String object;
+		String consequence;
+		String reversibility;
+		String actionText;
+		if (nonStandard) {
+			installRoot = installRootOrNull();
+			if (installRoot == null) {
+				JOptionPane.showMessageDialog(this, "请先选择可用的安装位置。",
+						"nginxUI - 标准安装", JOptionPane.WARNING_MESSAGE);
+				return;
+			}
+			object = "实例「" + MainFrame.InstanceRow.displayName(entry) + "」（扫描到的手工安装实例）\n"
+					+ "安装方式：" + modeText + "\n"
+					+ "安装位置：" + installRoot.getAbsolutePath();
+			consequence = "将按标准方式在当前安装位置下新建独立实例目录并注册 Windows 服务，"
+					+ "然后把原实例的 nginx.conf、include 子配置、证书与私钥复制到新实例（路径改写为新目录）。"
+					+ "原实例目录只读：不会被修改、删除或移动；原服务与进程也不会被停止。"
+					+ "新实例服务注册后不会自动启动。";
+			reversibility = "可撤销：迁移或校验失败会自动删除新建实例并卸载其服务，原实例不受影响；"
+					+ "成功后也可手动删除新实例目录与服务。";
+			actionText = "开始标准安装";
+		} else {
+			installRoot = null;
+			object = "实例「" + MainFrame.InstanceRow.displayName(entry) + "」\n升级方式：" + modeText;
+			consequence = "将用新版本执行 nginx -t 预检，随后停止该实例（以及与它共用同一 nginx.exe 的其它实例），"
+					+ "备份并替换 nginx.exe 后重新启动；升级期间站点不可访问。";
+			reversibility = "可撤销：升级成功后可通过「回滚」恢复上一版本；失败会自动还原备份，"
+					+ "配置、站点与日志文件均不受影响。";
+			actionText = "升级";
+		}
+		if (!ConfirmDialog.confirm(this, nonStandard ? "确认标准安装" : "确认升级",
+				object, consequence, reversibility, actionText)) {
 			return;
 		}
 
-		if (!OperationLock.tryAcquire("升级实例")) {
+		if (!OperationLock.tryAcquire(nonStandard ? "标准安装实例" : "升级实例")) {
 			setGuide(OperationLock.reason());
 			return;
 		}
@@ -831,12 +939,17 @@ public class UpgradePage extends JPanel {
 		final File zip = localZip;
 		final String version = targetVersion;
 		setBusy(true);
-		setStage("准备升级");
-		setGuide("正在准备升级，请勿离开本页…");
-		appendLog("========== 开始升级（" + modeText + "） ==========");
+		setStage(nonStandard ? "准备标准安装" : "准备升级");
+		setGuide(nonStandard
+				? "正在按标准方式全新安装并迁移配置，请勿离开本页…"
+				: "正在准备升级，请勿离开本页…");
+		appendLog("========== " + (nonStandard ? "开始标准安装（" : "开始升级（") + modeText + "） ==========");
 		new SwingWorker<NginxUpgradeManager.UpgradeResult, Void>() {
 			@Override
 			protected NginxUpgradeManager.UpgradeResult doInBackground() {
+				if (nonStandard) {
+					return manager.installStandardFromDiscovered(entry, version, zip, installRoot, progressSink());
+				}
 				return manager.upgrade(entry, version, zip, progressSink());
 			}
 
@@ -845,29 +958,45 @@ public class UpgradePage extends JPanel {
 				OperationLock.release();
 				NginxUpgradeManager.UpgradeResult r = collect(this);
 				setBusy(false);
-				lblCurrent.setText(StrUtil.emptyToDefault(manager.currentVersion(entry), "未知"));
+				if (!nonStandard) {
+					lblCurrent.setText(StrUtil.emptyToDefault(manager.currentVersion(entry), "未知"));
+				}
 				owner.onUpgradeFinished();
 				if (r != null && r.success) {
-					setStage("升级完成");
-					appendLog("========== 升级成功 ==========");
-					setGuide("升级完成：当前版本 " + StrUtil.emptyToDefault(r.toVersion, "未知")
-							+ "。如需撤销，可点击「回滚」。");
-					JOptionPane.showMessageDialog(UpgradePage.this, r.message,
-							"nginxUI - 升级成功", JOptionPane.INFORMATION_MESSAGE);
+					if (nonStandard) {
+						setStage("标准安装完成");
+						appendLog("========== 标准安装成功 ==========");
+						setGuide("标准安装完成：新实例已创建并迁移配置，服务已注册但未启动。"
+								+ "原实例未被修改，请确认后手动启动新实例。");
+						JOptionPane.showMessageDialog(UpgradePage.this, r.message,
+								"nginxUI - 标准安装成功", JOptionPane.INFORMATION_MESSAGE);
+					} else {
+						setStage("升级完成");
+						appendLog("========== 升级成功 ==========");
+						setGuide("升级完成：当前版本 " + StrUtil.emptyToDefault(r.toVersion, "未知")
+								+ "。如需撤销，可点击「回滚」。");
+						JOptionPane.showMessageDialog(UpgradePage.this, r.message,
+								"nginxUI - 升级成功", JOptionPane.INFORMATION_MESSAGE);
+					}
 				} else if (r != null && r.downloadTimeout) {
 					// 下载超过 180 秒: 判定失败, 停用在线升级, 仅保留离线入口
 					markOnlineTimeout();
-					appendLog("========== 升级失败: 安装包下载超时 ==========");
+					appendLog("========== 失败: 安装包下载超时 ==========");
 					JOptionPane.showMessageDialog(UpgradePage.this,
 							r.message + "\n\n在线升级已停用，请使用「离线升级」上传安装包后重试。",
 							"nginxUI - 在线升级失败", JOptionPane.ERROR_MESSAGE);
 				} else {
-					setStage("升级失败", true);
-					appendLog("========== 升级失败 ==========");
-					setGuide("升级失败，请查看上方日志排查原因后重试。");
+					boolean perm = r != null && r.permissionDenied;
+					setStage(nonStandard ? "标准安装失败" : "升级失败", true);
+					appendLog("========== " + (nonStandard ? "标准安装失败" : "升级失败")
+							+ (perm ? "（权限不足）" : "") + " ==========");
+					setGuide(perm
+							? "操作失败：当前账号没有写入权限。请以管理员身份重新打开本工具后重试。"
+							: "操作失败，请查看上方日志排查原因后重试。");
 					JOptionPane.showMessageDialog(UpgradePage.this,
-							r == null ? "升级异常中止" : r.message,
-							"nginxUI - 升级失败", JOptionPane.ERROR_MESSAGE);
+							r == null ? "操作异常中止" : r.message,
+							perm ? "nginxUI - 失败（权限不足）" : "nginxUI - 失败",
+							JOptionPane.ERROR_MESSAGE);
 				}
 				updateControls();
 				loadCurrentState();
@@ -990,6 +1119,11 @@ public class UpgradePage extends JPanel {
 		String busyReason = busy ? "正在执行，请稍候" : OperationLock.reason();
 		String timeoutReason = onlineTimeoutDisabled ? "在线检测已连续超时：切换本地安装包或稍后重试" : null;
 
+		if (tfInstallRoot != null) {
+			Theme.setEnabled(tfInstallRoot, idle, busyReason);
+			Theme.setEnabled(btnBrowseInstallRoot, idle, busyReason);
+		}
+
 		Theme.setEnabled(cbVersion, idle && onlineEnabled && !checkingOnline && !checkingZip,
 				busyReason != null ? busyReason
 						: (timeoutReason != null ? timeoutReason
@@ -1016,9 +1150,10 @@ public class UpgradePage extends JPanel {
 						: (checkingZip ? "正在解压安装包，请稍候"
 								: (zipVersion != null ? null : "尚未选择安装包：先上传并校验本地安装包")));
 
-		Theme.setEnabled(btnRollback, idle && !OperationLock.isBusy() && rollbackRecord != null,
+		Theme.setEnabled(btnRollback, idle && !OperationLock.isBusy() && rollbackRecord != null && !nonStandard,
 				busyReason != null ? busyReason
-						: (rollbackRecord != null ? null : "没有可回滚的升级记录"));
+						: (nonStandard ? "非标准安装实例不支持回滚：原实例未被修改，无需回滚"
+								: (rollbackRecord != null ? null : "没有可回滚的升级记录")));
 		Theme.setEnabled(btnClose, idle, busyReason);
 	}
 

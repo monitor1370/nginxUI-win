@@ -70,9 +70,32 @@ public final class ErrorReporter {
 		return sb.toString();
 	}
 
+	/**
+	 * 判断异常是否属于"没有权限/被拒绝访问"一类错误.
+	 * 用于在文件操作失败时区分"权限不足"与"文件被占用", 给出正确的下一步提示.
+	 */
+	public static boolean isPermissionDenied(Throwable error) {
+		Throwable t = error;
+		for (int depth = 0; t != null && depth < 8; depth++) {
+			if (t instanceof java.nio.file.AccessDeniedException || t instanceof SecurityException) {
+				return true;
+			}
+			String msg = t.getMessage();
+			if (msg != null) {
+				String lower = msg.toLowerCase();
+				if (lower.contains("access is denied") || msg.contains("拒绝访问")
+						|| lower.contains("permission denied") || msg.contains("权限不足")) {
+					return true;
+				}
+			}
+			Throwable cause = t.getCause();
+			t = (cause == t) ? null : cause;
+		}
+		return false;
+	}
+
 	/** 异常归类为可执行原因, 避免把 Java 类名或原始终端输出甩给用户 */
-	public static String friendlyReason(Throwable error) {
-		Throwable t = rootCause(error);
+	public static String friendlyReason(Throwable error) {		Throwable t = rootCause(error);
 		if (t == null) {
 			return I18n.t("errorReporter.unknown");
 		}

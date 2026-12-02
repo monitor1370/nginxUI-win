@@ -32,9 +32,20 @@ public class NginxInstallManager {
 		this.registry = registry;
 	}
 
-	/** 安装根目录: {工具目录}/instances, 所有全新安装的实例集中存放 */
-	public File instancesRoot() {
+	/**
+	 * 默认实例根目录: Windows 优先 D:\nginx-instances —— 与工具目录分离,
+	 * 避免工具自身升级/重装时误删实例目录; D 盘不可用时回退到工具目录/instances.
+	 */
+	public static File defaultInstancesRoot(File home) {
+		if (SystemTool.isWindows() && new File("D:/").isDirectory()) {
+			return FileUtil.mkdir(new File("D:/nginx-instances"));
+		}
 		return FileUtil.mkdir(new File(home, "instances"));
+	}
+
+	/** 安装根目录: 默认 D:\nginx-instances(Windows), 所有全新安装的实例集中存放 */
+	public File instancesRoot() {
+		return defaultInstancesRoot(home);
 	}
 
 	/**

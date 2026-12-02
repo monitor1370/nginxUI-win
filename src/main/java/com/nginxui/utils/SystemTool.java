@@ -40,4 +40,27 @@ public class SystemTool {
 		return true;
 	}
 
+	/**
+	 * 当前进程是否以管理员(提升)权限运行.
+	 * 仅 Windows 需要判断, 其它平台直接返回 true.
+	 */
+	public static boolean isElevated() {
+		if (!isWindows()) {
+			return true;
+		}
+		try {
+			return WinShell32.INSTANCE.IsUserAnAdmin() != 0;
+		} catch (Throwable e) {
+			// 拿不到时按"未提权"处理, 提示用户以管理员身份重试更安全
+			return false;
+		}
+	}
+
+	/** shell32 仅需的一个 API: 判断当前用户是否属于管理员组且已提权 */
+	private interface WinShell32 extends com.sun.jna.Library {
+		WinShell32 INSTANCE = com.sun.jna.Native.load("shell32", WinShell32.class);
+
+		int IsUserAnAdmin();
+	}
+
 }

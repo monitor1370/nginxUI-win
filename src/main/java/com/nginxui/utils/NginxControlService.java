@@ -70,6 +70,13 @@ public final class NginxControlService {
 					result.message = I18n.t("dash.control.alreadyRunning");
 					return result;
 				}
+				// 启动前端口占用检查: 与其它"正在运行"的实例共用端口会抢流量
+				String conflict = detectPortConflict(entry);
+				if (conflict != null) {
+					result.code = NginxErrorCode.START_FAILED;
+					result.message = NginxErrorCode.prefix(result.code, conflict);
+					return result;
+				}
 				// 启动前自动配置检测(nginx_basic.exe -t 优先, 其次 nginx.exe -t);
 				// 检测不通过也尝试启动一次: 启动成功给告警, 启动失败回显检测结果.
 				NginxDashboardUtils.ConfigTestResult pre = NginxConfigService.runNginxTest(workdir,
@@ -173,6 +180,13 @@ public final class NginxControlService {
 					result.running = true;
 					result.masterPid = serviceMasterPid(svcName);
 					result.message = I18n.t("dash.service.alreadyRunning");
+					return result;
+				}
+				// 启动前端口占用检查: 与其它"正在运行"的实例共用端口会抢流量
+				String conflict = detectPortConflict(entry);
+				if (conflict != null) {
+					result.code = NginxErrorCode.START_FAILED;
+					result.message = NginxErrorCode.prefix(result.code, conflict);
 					return result;
 				}
 				NginxDashboardUtils.ConfigTestResult pre = servicePreflight(entry);
@@ -399,9 +413,23 @@ public final class NginxControlService {
 				result.message = NginxErrorCode.message(result.code);
 				return false;
 			}
+			if (se.getErrorCode() == 5) {
+				result.code = NginxErrorCode.SERVICE_START_FAILED;
+				result.message = NginxErrorCode.prefix(result.code,
+						WindowsNginxServiceUtils.friendlyError(se));
+				return false;
+			}
+			// 启动较慢(首次启动被杀毒软件扫描/磁盘忙等): JNA 等待"非 pending 状态"超时,
+			// 但服务仍在 START_PENDING, 交给调用方继续轮询, 不直接判失败
+			int stateAfterCall = WindowsNginxServiceUtils.queryState(svcName);
+			if (isPending(stateAfterCall)
+					|| (isStartWaitTimeout(se) && stateAfterCall != Winsvc.SERVICE_STOPPED)) {
+				LOG.info("[{}] 服务{}启动等待超时, 仍在启动中, 继续等待: {}", NginxErrorCode.SERVICE_STARTING,
+						svcName, se.getMessage());
+				return true;
+			}
 			NginxExecUtils.sleepQuietly(1500L);
-			if (se.getErrorCode() != 5
-					&& WindowsNginxServiceUtils.queryState(svcName) == Winsvc.SERVICE_STOPPED) {
+			if (stateAfterCall == Winsvc.SERVICE_STOPPED) {
 				result.code = NginxErrorCode.SERVICE_START_FAILED;
 				result.message = NginxErrorCode.prefix(result.code, serviceCrashDiagnosis(entry, pre, verb));
 				return false;
@@ -412,8 +440,14 @@ public final class NginxControlService {
 			return false;
 		} catch (RuntimeException re) {
 			// JNA startService() 在服务最终不为RUNNING时抛 RuntimeException("Unable to start the service")
+			int stateAfterCall = WindowsNginxServiceUtils.queryState(svcName);
+			if (isPending(stateAfterCall)) {
+				LOG.info("[{}] 服务{}启动等待超时, 仍在启动中, 继续等待: {}", NginxErrorCode.SERVICE_STARTING,
+						svcName, re.getMessage());
+				return true;
+			}
 			NginxExecUtils.sleepQuietly(1500L);
-			if (WindowsNginxServiceUtils.queryState(svcName) == Winsvc.SERVICE_STOPPED) {
+			if (stateAfterCall == Winsvc.SERVICE_STOPPED) {
 				result.code = NginxErrorCode.SERVICE_START_FAILED;
 				result.message = NginxErrorCode.prefix(result.code, serviceCrashDiagnosis(entry, pre, verb));
 				return false;
@@ -422,6 +456,98 @@ public final class NginxControlService {
 			result.message = NginxErrorCode.message(result.code, re.getMessage());
 			return false;
 		}
+	}
+
+	/** 服务是否仍处于"启动中/继续中"的中间态 */
+	private static boolean isPending(int state) {
+		return state == Winsvc.SERVICE_START_PENDING || state == Winsvc.SERVICE_CONTINUE_PENDING;
+	}
+
+	/**
+	 * 是否是"等待服务离开 pending 状态"的超时错误(JNA startService 内置等待过短导致).
+	 * 这类错误不代表启动失败: 服务可能稍后自行进入 RUNNING.
+	 */
+	private static boolean isStartWaitTimeout(Throwable error) {
+		Throwable t = error;
+		for (int i = 0; t != null && i < 6; i++) {
+			String msg = t.getMessage();
+			if (msg != null) {
+				String lower = msg.toLowerCase();
+				if (lower.contains("non-pending state") || lower.contains("did not respond to the start")) {
+					return true;
+				}
+			}
+			t = t.getCause() == t ? null : t.getCause();
+		}
+		return false;
+	}
+
+	/**
+	 * 启动前端口占用检查: 若该实例监听的端口已被另一个"正在运行"的实例占用,
+	 * Windows 下 nginx 因 SO_REUSEADDR 仍可能启动成功, 但流量会被随机分发到两个实例.
+	 * @return null=无冲突; 否则返回可直接展示的冲突说明
+	 */
+	private static String detectPortConflict(NginxInstanceEntry entry) {
+		NginxInstanceRegistry registry = NginxInstanceRegistry.current();
+		if (entry == null || registry == null) {
+			return null;
+		}
+		List<String> mine;
+		try {
+			mine = NginxDashboardUtils.listenPortsOf(entry);
+		} catch (Exception e) {
+			return null;
+		}
+		if (mine == null || mine.isEmpty()) {
+			return null;
+		}
+		java.util.Set<String> mineSet = new java.util.LinkedHashSet<String>();
+		for (String port : mine) {
+			if (StrUtil.isNotEmpty(port)) {
+				mineSet.add(port.trim());
+			}
+		}
+		if (mineSet.isEmpty()) {
+			return null;
+		}
+		for (NginxInstanceEntry other : registry.entries()) {
+			if (other == null) {
+				continue;
+			}
+			if (StrUtil.isNotEmpty(entry.getId()) && entry.getId().equals(other.getId())) {
+				continue;
+			}
+			boolean otherRunning;
+			try {
+				otherRunning = NginxDashboardUtils.isInstanceRunning(other);
+			} catch (Exception e) {
+				continue;
+			}
+			if (!otherRunning) {
+				continue;
+			}
+			List<String> otherPorts;
+			try {
+				otherPorts = NginxDashboardUtils.listenPortsOf(other);
+			} catch (Exception e) {
+				continue;
+			}
+			if (otherPorts == null || otherPorts.isEmpty()) {
+				continue;
+			}
+			List<String> common = new ArrayList<String>();
+			for (String port : otherPorts) {
+				if (StrUtil.isNotEmpty(port) && mineSet.contains(port.trim()) && !common.contains(port.trim())) {
+					common.add(port.trim());
+				}
+			}
+			if (!common.isEmpty()) {
+				String name = StrUtil.emptyToDefault(other.getName(), other.getWinServiceName());
+				return "端口 " + StrUtil.join("/", common) + " 已被运行中的实例「" + name
+						+ "」占用；请先停止该实例，或调整当前实例的 listen 端口后重试。";
+			}
+		}
+		return null;
 	}
 
 	/**
